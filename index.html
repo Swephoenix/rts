@@ -1,0 +1,904 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Minimalistiskt Medeltida RTS</title>
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            user-select: none;
+        }
+        canvas {
+            display: block;
+        }
+        #ui-container {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            background: rgba(30, 30, 30, 0.85);
+            padding: 15px;
+            border-radius: 8px;
+            border: 2px solid #555;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+            pointer-events: auto;
+        }
+        .btn {
+            background: #4a4a4a;
+            color: white;
+            border: 1px solid #777;
+            padding: 10px 15px;
+            cursor: pointer;
+            border-radius: 4px;
+            font-weight: bold;
+            transition: background 0.2s;
+        }
+        .btn:hover { background: #666; }
+        .btn.active { background: #2c5e2e; border-color: #4CAF50; }
+        
+        #context-panel {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            background: rgba(30, 30, 30, 0.8);
+            padding: 15px;
+            border-radius: 8px;
+            border: 2px solid #555;
+            color: white;
+            display: none;
+            flex-direction: column;
+            gap: 10px;
+            min-width: 180px;
+        }
+        .hint {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: rgba(255,255,255,0.7);
+            background: rgba(0,0,0,0.5);
+            padding: 10px;
+            border-radius: 5px;
+            pointer-events: none;
+            font-size: 13px;
+            line-height: 1.4;
+        }
+    </style>
+</head>
+<body>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <div class="hint">
+        Växla spelläge med <strong>[TAB]</strong> eller knappen nedan.<br>
+        Skrolla med musen för att zooma in/ut.<br>
+        <strong>Bygg en Armory i Command Mode och gå nära den med ledaren för att fylla på skott!</strong><br>
+        <span id="hint-mode-text"><strong>Command Mode</strong>: WASD styr kameran. Klicka & dra box för att markera soldater.</span>
+    </div>
+
+    <!-- Bygg-meny + spellägesväxlare -->
+    <div id="ui-container">
+        <button class="btn" id="btn-mode" onclick="toggleGameMode()" style="background:#5c3a80; border-color:#8e50db;">Byt till Personal Mode (TAB)</button>
+        
+        <!-- En separat behållare för byggknappar så att de döljs i Personal Mode -->
+        <span id="build-menu-wrapper" style="display: flex; align-items: center; gap: 10px;">
+            <div style="width: 2px; height: 30px; background: #555; margin: 0 5px;"></div>
+            <button class="btn" id="btn-mainhouse" onclick="setBuildMode('MainHouse')">Bygg Main House</button>
+            <button class="btn" id="btn-barrack" onclick="setBuildMode('Barrack')">Bygg Barrack</button>
+            <button class="btn" id="btn-watchtower" onclick="setBuildMode('Watchtower')">Bygg Watchtower</button>
+            <button class="btn" id="btn-armory" onclick="setBuildMode('Armory')">Bygg Armory</button>
+        </span>
+    </div>
+
+    <!-- Meny för vald byggnad -->
+    <div id="context-panel">
+        <h3 id="context-title" style="margin:0 0 5px 0;">Barrack</h3>
+        <p id="context-info" style="margin:0 0 10px 0; font-size:12px; color:#aaa;">Inget i kö</p>
+        <button class="btn" id="btn-spawn-soldier" onclick="spawnSoldier()">Producera Soldat (S)</button>
+    </div>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    
+    const contextPanel = document.getElementById('context-panel');
+    const contextTitle = document.getElementById('context-title');
+    const contextInfo = document.getElementById('context-info');
+    const btnSpawn = document.getElementById('btn-spawn-soldier');
+    const hintModeText = document.getElementById('hint-mode-text');
+    const buildMenuWrapper = document.getElementById('build-menu-wrapper');
+
+    function resize() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // Spelvärldens inställningar
+    const MAP_WIDTH = 4000;
+    const MAP_HEIGHT = 4000;
+    
+    // Spelläge & Kamera
+    let gameMode = 'Command'; // 'Command' eller 'Personal'
+    let zoom = 1.0;
+    const MIN_ZOOM = 0.3; 
+    const MAX_ZOOM = 2.5; 
+    const camera = { x: MAP_WIDTH/2 - canvas.width/2, y: MAP_HEIGHT/2 - canvas.height/2, speed: 15 };
+    
+    // Input-status
+    const keys = { w: false, a: false, s: false, d: false };
+    const mouse = { x: 0, y: 0, worldX: 0, worldY: 0, edgePanX: 0, edgePanY: 0 };
+    let buildMode = null;
+
+    // Markeringsbox-status
+    let isDragging = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+
+    // Listor för spelobjekt
+    const entities = [];
+    const terrainFeatures = [];
+    const projectiles = [];
+    let selectedEntity = null;
+    let leader = null; // Den röda ledaren
+
+    // Byggnadsdata
+    const BUILDINGS = {
+        MainHouse:  { width: 120, height: 100, color: '#3a5a80', name: 'Main House' },
+        Barrack:    { width: 100, height: 80,  color: '#803a3a', name: 'Barrack' },
+        Watchtower: { width: 40,  height: 40,  color: '#555555', name: 'Watchtower' },
+        Armory:     { width: 90,   height: 90,  color: '#8f6f3d', name: 'Armory' } // Tillagd Armory
+    };
+
+    // Generera fejk-3D terräng
+    function generateTerrain() {
+        for(let i = 0; i < 30; i++) {
+            terrainFeatures.push({
+                x: Math.random() * (MAP_WIDTH - 400),
+                y: Math.random() * (MAP_HEIGHT - 400),
+                w: 200 + Math.random() * 400,
+                h: 200 + Math.random() * 300,
+                elevation: 15 + Math.random() * 20
+            });
+        }
+    }
+    generateTerrain();
+
+    // Projektil-klass (för skott)
+    class Projectile {
+        constructor(x, y, targetX, targetY) {
+            this.x = x;
+            this.y = y;
+            const dx = targetX - x;
+            const dy = targetY - y;
+            const dist = Math.hypot(dx, dy);
+            this.vx = dist > 0 ? (dx / dist) * 14 : 14;
+            this.vy = dist > 0 ? (dy / dist) * 14 : 0;
+            this.life = 100; 
+            this.size = 4;
+        }
+
+        update() {
+            this.x += this.vx;
+            this.y += this.vy;
+            this.life--;
+
+            // Kollision mot NPCs
+            for (let i = 0; i < entities.length; i++) {
+                const ent = entities[i];
+                if (ent.isUnit && ent.isNPC) {
+                    if (Math.hypot(this.x - ent.x, this.y - ent.y) < ent.size) {
+                        entities.splice(i, 1); 
+                        this.life = 0; 
+                        break;
+                    }
+                }
+            }
+
+            // Kollision mot byggnader
+            const buildings = entities.filter(e => !e.isUnit);
+            for (let b of buildings) {
+                const rx = b.x - b.width/2;
+                const ry = b.y - b.height/2;
+                if (this.x > rx && this.x < rx + b.width && this.y > ry && this.y < ry + b.height) {
+                    this.life = 0;
+                    break;
+                }
+            }
+
+            // Kollision mot terränghöjder
+            for (let t of terrainFeatures) {
+                if (this.x > t.x && this.x < t.x + t.w && this.y > t.y && this.y < t.y + t.h) {
+                    this.life = 0;
+                    break;
+                }
+            }
+        }
+
+        draw(ctx) {
+            ctx.fillStyle = '#ffaa00';
+            ctx.beginPath();
+            ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+
+    // Entitets-klass
+    class Entity {
+        constructor(x, y, isUnit = false) {
+            this.x = x;
+            this.y = y;
+            this.isUnit = isUnit;
+            this.selected = false;
+        }
+    }
+
+    class Building extends Entity {
+        constructor(x, y, type) {
+            super(x, y, false);
+            this.type = type;
+            this.width = BUILDINGS[type].width;
+            this.height = BUILDINGS[type].height;
+            this.color = BUILDINGS[type].color;
+            this.name = BUILDINGS[type].name;
+            
+            this.productionQueue = [];
+            this.productionProgress = 0;
+            this.productionTime = 120; 
+        }
+
+        update() {
+            if (this.type === 'Barrack' && this.productionQueue.length > 0) {
+                this.productionProgress++;
+                
+                if (this.productionProgress >= this.productionTime) {
+                    const soldier = new Unit(this.x, this.y + this.height/2 + 25, false);
+                    soldier.targetY += 40; 
+                    entities.push(soldier);
+                    
+                    this.productionQueue.shift(); 
+                    this.productionProgress = 0; 
+                }
+            }
+
+            // Omladdning vid Armory
+            if (this.type === 'Armory') {
+                const rx = this.x - this.width/2;
+                const ry = this.y - this.height/2;
+
+                // Hitta närmaste punkten på Armoryns rektangel till ledaren
+                const closestX = Math.max(rx, Math.min(leader.x, rx + this.width));
+                const closestY = Math.max(ry, Math.min(leader.y, ry + this.height));
+                const dist = Math.hypot(leader.x - closestX, leader.y - closestY);
+
+                // Om ledaren är i kontakt med Armory och saknar skott, ladda om!
+                if (dist < (leader.size / 2) + 12) {
+                    if (leader.ammo < 6) {
+                        leader.ammo = 6;
+                        leader.reloadTimer = 90; // Visa grön text "+6 SKOTT" i 1.5 sekunder
+                    }
+                }
+            }
+        }
+        
+        draw(ctx) {
+            const rx = this.x - this.width/2;
+            const ry = this.y - this.height/2;
+
+            ctx.fillStyle = '#222';
+            ctx.fillRect(rx + 5, ry + 5, this.width, this.height + (this.type === 'Watchtower' ? 60 : 20));
+
+            ctx.fillStyle = this.color;
+            ctx.fillRect(rx, ry - (this.type === 'Watchtower' ? 40 : 0), this.width, this.height + (this.type === 'Watchtower' ? 40 : 0));
+            
+            ctx.fillStyle = 'rgba(255,255,255,0.1)';
+            ctx.fillRect(rx, ry - (this.type === 'Watchtower' ? 40 : 0), this.width, this.height/2);
+
+            if (this.type === 'Barrack' && this.productionQueue.length > 0) {
+                const barW = this.width;
+                const barH = 6;
+                const barX = rx;
+                const barY = ry - (this.selected ? 25 : 15);
+
+                ctx.fillStyle = '#222';
+                ctx.fillRect(barX, barY, barW, barH);
+
+                const pct = this.productionProgress / this.productionTime;
+                ctx.fillStyle = '#4CAF50';
+                ctx.fillRect(barX, barY, barW * pct, barH);
+
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 10px sans-serif';
+                ctx.textAlign = 'left';
+                ctx.fillText(`Kö: ${this.productionQueue.length}`, barX, barY - 4);
+            }
+
+            if (this.selected) {
+                ctx.strokeStyle = '#ffff00';
+                ctx.lineWidth = 3;
+                ctx.strokeRect(rx, ry - (this.type === 'Watchtower' ? 40 : 0), this.width, this.height + (this.type === 'Watchtower' ? 40 : 0));
+            }
+        }
+    }
+
+    class Unit extends Entity {
+        constructor(x, y, isNPC = false) {
+            super(x, y, true);
+            this.isNPC = isNPC;
+            this.targetX = x;
+            this.targetY = y;
+            this.speed = isNPC ? 1 : 3;
+            this.size = 15;
+            this.timer = 0;
+            
+            this.isLeader = false; 
+            this.ammo = 6; 
+            this.reloadTimer = 0; // Timer för omladdningsindikator
+        }
+
+        update() {
+            if (!(this.isLeader && gameMode === 'Personal')) {
+                const dx = this.targetX - this.x;
+                const dy = this.targetY - this.y;
+                const dist = Math.hypot(dx, dy);
+
+                if (dist > this.speed) {
+                    this.x += (dx / dist) * this.speed;
+                    this.y += (dy / dist) * this.speed;
+                }
+            }
+
+            if (this.isNPC) {
+                this.timer++;
+                if (this.timer > 120 && Math.random() < 0.01) {
+                    this.targetX = this.x + (Math.random() - 0.5) * 300;
+                    this.targetY = this.y + (Math.random() - 0.5) * 300;
+                    this.targetX = Math.max(50, Math.min(MAP_WIDTH - 50, this.targetX));
+                    this.targetY = Math.max(50, Math.min(MAP_HEIGHT - 50, this.targetY));
+                    this.timer = 0;
+                }
+            }
+        }
+
+        draw(ctx) {
+            ctx.fillStyle = 'rgba(0,0,0,0.4)';
+            ctx.beginPath();
+            ctx.ellipse(this.x, this.y, this.size, this.size/2, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            if (this.isLeader) {
+                ctx.fillStyle = '#ff3333';
+            } else {
+                ctx.fillStyle = this.isNPC ? '#8c7752' : '#4287f5';
+            }
+            
+            ctx.fillRect(this.x - this.size/2, this.y - this.size*1.5, this.size, this.size*1.5);
+            
+            ctx.fillStyle = '#ffccaa';
+            ctx.fillRect(this.x - this.size/3, this.y - this.size*2, this.size*0.66, this.size/1.5);
+
+            // Visa omladdningsindikator text ovanför ledaren
+            if (this.isLeader && this.reloadTimer > 0) {
+                this.reloadTimer--;
+                ctx.fillStyle = '#2eed3a';
+                ctx.font = 'bold 12px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.fillText('+6 SKOTT!', this.x, this.y - this.size * 2.5);
+            }
+
+            if (this.selected) {
+                ctx.strokeStyle = '#00ff00';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.size + 5, 0, Math.PI * 2);
+                ctx.stroke();
+            }
+        }
+    }
+
+    // 1. SKAPA RÖD LEDARE FÖRST
+    leader = new Unit(MAP_WIDTH/2 + 100, MAP_HEIGHT/2 + 100, false);
+    leader.isLeader = true;
+    entities.push(leader);
+
+    // 2. Skapa startbyggnad
+    entities.push(new Building(MAP_WIDTH/2, MAP_HEIGHT/2, 'MainHouse'));
+
+    // 3. NPC:er
+    for(let i=0; i<40; i++) {
+        entities.push(new Unit(Math.random()*MAP_WIDTH, Math.random()*MAP_HEIGHT, true));
+    }
+
+
+    // ---- KOLLISIONSHANTERING ----
+
+    function resolveCollisions() {
+        const units = entities.filter(e => e.isUnit);
+        const buildings = entities.filter(e => !e.isUnit);
+
+        // Enhet-till-Enhet
+        for (let i = 0; i < units.length; i++) {
+            const u1 = units[i];
+            for (let j = i + 1; j < units.length; j++) {
+                const u2 = units[j];
+                const dx = u2.x - u1.x;
+                const dy = u2.y - u1.y;
+                const dist = Math.hypot(dx, dy);
+                const minDist = (u1.size + u2.size) * 0.8; 
+                
+                if (dist < minDist) {
+                    const overlap = minDist - dist;
+                    const nx = dist > 0 ? dx / dist : Math.random() - 0.5;
+                    const ny = dist > 0 ? dy / dist : Math.random() - 0.5;
+                    const length = Math.hypot(nx, ny);
+                    
+                    const pushX = (nx / length) * (overlap / 2);
+                    const pushY = (ny / length) * (overlap / 2);
+                    
+                    u1.x -= pushX;
+                    u1.y -= pushY;
+                    u2.x += pushX;
+                    u2.y += pushY;
+                }
+            }
+        }
+
+        // Enhet-till-Byggnad
+        units.forEach(u => {
+            buildings.forEach(b => {
+                const rx = b.x - b.width/2;
+                const ry = b.y - b.height/2;
+
+                const closestX = Math.max(rx, Math.min(u.x, rx + b.width));
+                const closestY = Math.max(ry, Math.min(u.y, ry + b.height));
+
+                const dx = u.x - closestX;
+                const dy = u.y - closestY;
+                const dist = Math.hypot(dx, dy);
+                const r = u.size / 2;
+
+                if (dist < r) {
+                    const overlap = r - dist;
+                    if (dist === 0) {
+                        const dl = u.x - rx;
+                        const dr = rx + b.width - u.x;
+                        const dt = u.y - ry;
+                        const db = ry + b.height - u.y;
+                        const minVal = Math.min(dl, dr, dt, db);
+                        if (minVal === dl) u.x -= r;
+                        else if (minVal === dr) u.x += r;
+                        else if (minVal === dt) u.y -= r;
+                        else u.y += r;
+                    } else {
+                        u.x += (dx / dist) * overlap;
+                        u.y += (dy / dist) * overlap;
+                    }
+                }
+            });
+        });
+
+        // Enhet-till-Terränghöjd
+        units.forEach(u => {
+            terrainFeatures.forEach(t => {
+                const closestX = Math.max(t.x, Math.min(u.x, t.x + t.w));
+                const closestY = Math.max(t.y, Math.min(u.y, t.y + t.h));
+
+                const dx = u.x - closestX;
+                const dy = u.y - closestY;
+                const dist = Math.hypot(dx, dy);
+                const r = u.size / 2;
+
+                if (dist < r) {
+                    const overlap = r - dist;
+                    if (dist === 0) {
+                        const dl = u.x - t.x;
+                        const dr = t.x + t.w - u.x;
+                        const dt = u.y - t.y;
+                        const db = t.y + t.h - u.y;
+                        const minVal = Math.min(dl, dr, dt, db);
+                        if (minVal === dl) u.x -= r;
+                        else if (minVal === dr) u.x += r;
+                        else if (minVal === dt) u.y -= r;
+                        else u.y += r;
+                    } else {
+                        u.x += (dx / dist) * overlap;
+                        u.y += (dy / dist) * overlap;
+                    }
+                }
+            });
+        });
+
+        // Håll inom gränser
+        units.forEach(u => {
+            u.x = Math.max(u.size, Math.min(MAP_WIDTH - u.size, u.x));
+            u.y = Math.max(u.size, Math.min(MAP_HEIGHT - u.size, u.y));
+        });
+    }
+
+
+    // ---- KONTROLLER & SPELLÄGESVÄXLING ----
+
+    function toggleGameMode() {
+        if (gameMode === 'Command') {
+            gameMode = 'Personal';
+            document.getElementById('btn-mode').innerText = 'Byt till Command Mode (TAB)';
+            document.getElementById('btn-mode').style.background = '#8e50db';
+            hintModeText.innerHTML = `<strong>Personal Mode</strong>: WASD styr den röda ledaren. Vänsterklick siktar & skjuter projektiler! (Byggläge inaktivt)`;
+            
+            buildMenuWrapper.style.display = 'none';
+            setBuildMode(null); 
+
+            entities.forEach(ent => ent.selected = false);
+            leader.selected = true;
+            selectedEntity = leader;
+        } else {
+            gameMode = 'Command';
+            document.getElementById('btn-mode').innerText = 'Byt till Personal Mode (TAB)';
+            document.getElementById('btn-mode').style.background = '#5c3a80';
+            hintModeText.innerHTML = `<strong>Command Mode</strong>: WASD styr kameran. Klicka & dra box för att markera soldater.`;
+            
+            buildMenuWrapper.style.display = 'flex';
+
+            leader.selected = false;
+            if (selectedEntity === leader) selectedEntity = null;
+        }
+    }
+
+    window.addEventListener('keydown', e => {
+        const key = e.key.toLowerCase();
+        if(key in keys) keys[key] = true;
+        if(e.key === 'Escape') setBuildMode(null);
+
+        if (e.key === 'Tab') {
+            e.preventDefault(); 
+            toggleGameMode();
+        }
+
+        if (key === 's') {
+            if (gameMode === 'Command' && selectedEntity && selectedEntity.type === 'Barrack') {
+                spawnSoldier();
+            }
+        }
+    });
+
+    window.addEventListener('keyup', e => {
+        if(e.key.toLowerCase() in keys) keys[e.key.toLowerCase()] = false;
+    });
+
+    window.addEventListener('wheel', e => {
+        const worldXBefore = (mouse.x / zoom) + camera.x;
+        const worldYBefore = (mouse.y / zoom) + camera.y;
+
+        const zoomFactor = e.deltaY > 0 ? 0.9 : 1.1; 
+        zoom *= zoomFactor;
+        zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
+
+        camera.x = worldXBefore - (mouse.x / zoom);
+        camera.y = worldYBefore - (mouse.y / zoom);
+
+        mouse.worldX = (mouse.x / zoom) + camera.x;
+        mouse.worldY = (mouse.y / zoom) + camera.y;
+    }, { passive: true });
+
+    window.addEventListener('mousemove', e => {
+        mouse.x = e.clientX;
+        mouse.y = e.clientY;
+        
+        mouse.worldX = (mouse.x / zoom) + camera.x;
+        mouse.worldY = (mouse.y / zoom) + camera.y;
+
+        const EDGE = 40;
+        mouse.edgePanX = 0;
+        mouse.edgePanY = 0;
+        
+        if (gameMode === 'Command') {
+            if (mouse.x < EDGE) mouse.edgePanX = -1;
+            else if (mouse.x > canvas.width - EDGE) mouse.edgePanX = 1;
+            if (mouse.y < EDGE) mouse.edgePanY = -1;
+            else if (mouse.y > canvas.height - EDGE) mouse.edgePanY = 1;
+        }
+    });
+
+    window.addEventListener('mousedown', e => {
+        if (e.target !== canvas) return; 
+        
+        if (e.button === 0) { 
+            if (gameMode === 'Personal') {
+                // Skjut
+                if (leader.ammo > 0) {
+                    projectiles.push(new Projectile(leader.x, leader.y - leader.size, mouse.worldX, mouse.worldY));
+                    leader.ammo--;
+                }
+            } else {
+                if (buildMode) {
+                    entities.push(new Building(mouse.worldX, mouse.worldY, buildMode));
+                    setBuildMode(null);
+                } else {
+                    isDragging = true;
+                    dragStartX = mouse.worldX;
+                    dragStartY = mouse.worldY;
+                }
+            }
+        } else if (e.button === 2) { 
+            if (gameMode === 'Command') {
+                entities.forEach(ent => {
+                    if (ent.isUnit && !ent.isNPC && ent.selected) {
+                        ent.targetX = mouse.worldX;
+                        ent.targetY = mouse.worldY;
+                    }
+                });
+            }
+        }
+    });
+
+    window.addEventListener('mouseup', e => {
+        if (e.button === 0 && isDragging) {
+            isDragging = false;
+
+            const xMin = Math.min(dragStartX, mouse.worldX);
+            const xMax = Math.max(dragStartX, mouse.worldX);
+            const yMin = Math.min(dragStartY, mouse.worldY);
+            const yMax = Math.max(dragStartY, mouse.worldY);
+            const boxW = xMax - xMin;
+            const boxH = yMax - yMin;
+
+            if (boxW < 6 && boxH < 6) {
+                let clickedEntity = null;
+                for (let i = entities.length - 1; i >= 0; i--) {
+                    const ent = entities[i];
+                    if (ent.isUnit) {
+                        if (Math.hypot(mouse.worldX - ent.x, mouse.worldY - ent.y) < ent.size * 2) {
+                            clickedEntity = ent;
+                            break;
+                        }
+                    } else {
+                        const rx = ent.x - ent.width/2;
+                        const ry = ent.y - ent.height/2;
+                        if (mouse.worldX > rx && mouse.worldX < rx + ent.width &&
+                            mouse.worldY > ry && mouse.worldY < ry + ent.height) {
+                            clickedEntity = ent;
+                            break;
+                        }
+                    }
+                }
+
+                entities.forEach(ent => ent.selected = false);
+                if (selectedEntity) selectedEntity.selected = false;
+
+                if (clickedEntity && (!clickedEntity.isUnit || !clickedEntity.isNPC)) {
+                    selectedEntity = clickedEntity;
+                    selectedEntity.selected = true;
+                } else {
+                    selectedEntity = null;
+                }
+            } else {
+                if (selectedEntity) selectedEntity.selected = false;
+                selectedEntity = null;
+                entities.forEach(ent => ent.selected = false);
+
+                entities.forEach(ent => {
+                    if (ent.isUnit && !ent.isNPC) {
+                        if (ent.x >= xMin && ent.x <= xMax && ent.y >= yMin && ent.y <= yMax) {
+                            ent.selected = true;
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    window.addEventListener('contextmenu', e => {
+        if (e.target === canvas) e.preventDefault();
+    });
+
+    function setBuildMode(type) {
+        if (gameMode === 'Personal') return;
+
+        buildMode = type;
+        document.querySelectorAll('#ui-container .btn').forEach(b => b.classList.remove('active'));
+        if(type) {
+            document.getElementById(`btn-${type.toLowerCase()}`).classList.add('active');
+            if (selectedEntity) selectedEntity.selected = false;
+            selectedEntity = null;
+        }
+    }
+
+    function updateUI() {
+        if (gameMode === 'Command' && selectedEntity && !selectedEntity.isUnit) {
+            contextPanel.style.display = 'flex';
+            contextTitle.innerText = selectedEntity.name;
+            
+            if (selectedEntity.type === 'Barrack') {
+                btnSpawn.style.display = 'block';
+                const queueSize = selectedEntity.productionQueue.length;
+                if (queueSize > 0) {
+                    contextInfo.innerText = `${queueSize} i produktion/kö (max 5)`;
+                } else {
+                    contextInfo.innerText = "Ingen produktion aktiv";
+                }
+                btnSpawn.innerText = `Producera Soldat (${queueSize}/5)`;
+            } else if (selectedEntity.type === 'Armory') {
+                contextInfo.innerText = "Fyller på ledarens ammunition till max (6 skott) vid kontakt.";
+                btnSpawn.style.display = 'none';
+            } else {
+                contextInfo.innerText = "Grundläggande byggnad";
+                btnSpawn.style.display = 'none';
+            }
+        } else {
+            contextPanel.style.display = 'none';
+        }
+    }
+
+    window.spawnSoldier = function() {
+        if (selectedEntity && selectedEntity.type === 'Barrack') {
+            if (selectedEntity.productionQueue.length < 5) {
+                selectedEntity.productionQueue.push('soldier');
+            }
+        }
+    }
+
+    // ---- HUVUD-LOOP ----
+
+    function update() {
+        if (gameMode === 'Command') {
+            let moveX = 0, moveY = 0;
+            if (keys.w || mouse.edgePanY === -1) moveY = -1;
+            if (keys.s || mouse.edgePanY === 1) moveY = 1;
+            if (keys.a || mouse.edgePanX === -1) moveX = -1;
+            if (keys.d || mouse.edgePanX === 1) moveX = 1;
+
+            camera.x += (moveX * camera.speed) / zoom;
+            camera.y += (moveY * camera.speed) / zoom;
+        } else {
+            let dx = 0, dy = 0;
+            if (keys.w) dy = -1;
+            if (keys.s) dy = 1;
+            if (keys.a) dx = -1;
+            if (keys.d) dx = 1;
+            
+            if (dx !== 0 || dy !== 0) {
+                const len = Math.hypot(dx, dy);
+                leader.x += (dx / len) * leader.speed;
+                leader.y += (dy / len) * leader.speed;
+                
+                leader.x = Math.max(leader.size, Math.min(MAP_WIDTH - leader.size, leader.x));
+                leader.y = Math.max(leader.size, Math.min(MAP_HEIGHT - leader.size, leader.y));
+                
+                leader.targetX = leader.x;
+                leader.targetY = leader.y;
+            }
+
+            const targetCamX = leader.x - canvas.width / (2 * zoom);
+            const targetCamY = leader.y - canvas.height / (2 * zoom);
+            camera.x += (targetCamX - camera.x) * 0.1;
+            camera.y += (targetCamY - camera.y) * 0.1;
+        }
+
+        camera.x = Math.max(0, Math.min(MAP_WIDTH - (canvas.width / zoom), camera.x));
+        camera.y = Math.max(0, Math.min(MAP_HEIGHT - (canvas.height / zoom), camera.y));
+
+        entities.forEach(ent => {
+            if (ent.update) ent.update();
+        });
+
+        projectiles.forEach(p => p.update());
+        for (let i = projectiles.length - 1; i >= 0; i--) {
+            if (projectiles[i].life <= 0) {
+                projectiles.splice(i, 1);
+            }
+        }
+
+        resolveCollisions();
+        updateUI();
+    }
+
+    function draw() {
+        ctx.fillStyle = '#3a4f2f';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        
+        ctx.save();
+        ctx.scale(zoom, zoom);
+        ctx.translate(-camera.x, -camera.y);
+
+        // Rita Terräng
+        terrainFeatures.forEach(t => {
+            ctx.fillStyle = '#26331f'; 
+            ctx.fillRect(t.x, t.y + t.elevation, t.w, t.h);
+            ctx.fillStyle = '#4a6b38';
+            ctx.fillRect(t.x, t.y, t.w, t.h);
+            ctx.strokeStyle = '#5a7a45';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(t.x, t.y, t.w, t.h);
+        });
+
+        // Y-sorting
+        entities.sort((a, b) => a.y - b.y);
+
+        entities.forEach(ent => ent.draw(ctx));
+        projectiles.forEach(p => p.draw(ctx));
+
+        // Rita sikte & siktlinje i Personal Mode
+        if (gameMode === 'Personal') {
+            ctx.strokeStyle = 'rgba(255, 0, 0, 0.3)';
+            ctx.lineWidth = 1.5 / zoom;
+            ctx.setLineDash([5, 5]);
+            ctx.beginPath();
+            ctx.moveTo(leader.x, leader.y - leader.size);
+            ctx.lineTo(mouse.worldX, mouse.worldY);
+            ctx.stroke();
+            ctx.setLineDash([]); 
+
+            ctx.strokeStyle = '#ff3333';
+            ctx.lineWidth = 2 / zoom;
+            ctx.beginPath();
+            ctx.arc(mouse.worldX, mouse.worldY, 12 / zoom, 0, Math.PI * 2);
+            ctx.stroke();
+            
+            ctx.beginPath();
+            ctx.moveTo(mouse.worldX - 4 / zoom, mouse.worldY);
+            ctx.lineTo(mouse.worldX + 4 / zoom, mouse.worldY);
+            ctx.moveTo(mouse.worldX, mouse.worldY - 4 / zoom);
+            ctx.lineTo(mouse.worldX, mouse.worldY + 4 / zoom);
+            ctx.stroke();
+        }
+
+        // Byggnadssiluett i byggläge
+        if (buildMode && gameMode !== 'Personal') {
+            const b = BUILDINGS[buildMode];
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
+            ctx.fillRect(mouse.worldX - b.width/2, mouse.worldY - b.height/2, b.width, b.height);
+            ctx.strokeStyle = '#ffffff';
+            ctx.strokeRect(mouse.worldX - b.width/2, mouse.worldY - b.height/2, b.width, b.height);
+        }
+
+        // Markeringsbox i Command mode
+        if (isDragging) {
+            ctx.strokeStyle = '#00ff00';
+            ctx.lineWidth = 2 / zoom; 
+            ctx.fillStyle = 'rgba(0, 255, 0, 0.15)';
+            ctx.fillRect(dragStartX, dragStartY, mouse.worldX - dragStartX, mouse.worldY - dragStartY);
+            ctx.strokeRect(dragStartX, dragStartY, mouse.worldX - dragStartX, mouse.worldY - dragStartY);
+        }
+
+        ctx.restore();
+
+        // ---- RITA HUD ----
+        ctx.fillStyle = 'rgba(30, 30, 30, 0.85)';
+        ctx.strokeStyle = '#555';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(canvas.width / 2 - 160, 20, 320, 55, 8);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 12px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(`SPELLÄGE: ${gameMode === 'Command' ? 'COMMAND MODE (RTS)' : 'PERSONAL MODE (TREDJEPERSON)'}`, canvas.width / 2, 40);
+        
+        ctx.font = '11px sans-serif';
+        ctx.fillStyle = leader.ammo > 0 ? '#ffcc00' : '#ff3333';
+        ctx.fillText(`LEDARENS AMMUNITION: ${leader.ammo} / 6 SKOTT`, canvas.width / 2, 58);
+    }
+
+    function gameLoop() {
+        update();
+        draw();
+        requestAnimationFrame(gameLoop);
+    }
+
+    gameLoop();
+
+</script>
+</body>
+</html>
